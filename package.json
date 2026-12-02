@@ -1,0 +1,28 @@
+{
+  "name": "@yadro/sdk",
+  "version": "0.12.0",
+  "description": "SDK приложений «Ядра» 0.12.0: типы манифеста и функций (index.ts), библиотеки моста (bridge.ts), сборщик пакета (yadro-pack).",
+  "type": "module",
+  "license": "UNLICENSED",
+  "engines": {
+    "node": ">=22"
+  },
+  "bin": {
+    "yadro-pack": "./pack.mjs"
+  },
+  "exports": {
+    ".": {
+      "types": "./index.ts"
+    },
+    "./bridge": {
+      "types": "./bridge.ts"
+    },
+    "./pack": "./pack.mjs"
+  },
+  "files": [
+    "index.ts",
+    "bridge.ts",
+    "pack.mjs",
+    "README.md"
+  ]
+}
