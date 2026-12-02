@@ -5,8 +5,10 @@ SDK приложений и шаблонов интерфейса «Ядра». 
 ## Установка
 
 ```bash
-npm i -D github:PluusOdin/yadro_sdk#v0.12.0
+npm i -D https://github.com/PluusOdin/yadro_sdk/archive/refs/tags/v0.12.0.tar.gz
 ```
+
+Архив тега, а не `github:…`: lock-файл не зависит от SSH-ключей, и `npm ci` в GitHub Actions проходит без доступа к git.
 
 ## Что внутри
 
