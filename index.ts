@@ -180,6 +180,10 @@ export interface Api {
   delete<T = any>(path: string, body?: unknown): Promise<T>;
   put<T = any>(path: string, body?: unknown): Promise<T>;
   request<T = any>(method: 'GET' | 'POST' | 'PUT' | 'PATCH' | 'DELETE', path: string, body?: unknown): Promise<T>;
+  /** Прикрепить файл (multipart, часть file): upload(`/records/${id}/files/${field}`, { name, mime, bytes }). */
+  upload<T = any>(path: string, file: { name: string; mime?: string; bytes: Uint8Array }): Promise<T>;
+  /** Скачать файл байтами, до 10 МБ: download(`/files/${fileId}`). */
+  download(path: string): Promise<{ bytes: Uint8Array; mime: string | null; name: string | null }>;
 }
 
 /** Внутренние данные приложения (Пр-58): «ключ → значение», до 1000 ключей и 64 КБ на значение. */

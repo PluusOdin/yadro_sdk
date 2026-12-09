@@ -79,6 +79,43 @@ export interface ScreenOptions {
   onPath?(path: string): void;
   /** Высота рамки по содержимому (режим auto, Ин-69); по умолчанию — да. */
   autoHeight?: boolean;
+  /** Закрылся слайдер, который открыл этот экран (Ин-107): result — то, что передал y.slider.close(result). */
+  onSliderClose?(result: unknown): void;
+}
+
+/** Что открыть в слайдере (Ин-107): экран приложения; app и file по умолчанию — этого экрана. */
+export interface SliderTarget { app?: string; file?: string; path?: string }
+
+export interface ScreenSlider {
+  /** Хозяин умеет слайдеры (прислал yadro.slider.host). Нет — открывайте карточку у себя. */
+  readonly supported: boolean;
+  /** Глубина: 0 — экран не в слайдере, 1 — в первом слайдере, 2 — во вложенном… */
+  readonly depth: number;
+  /**
+   * Открыть экран в слайдере поверх всего окна: '/a/<код>/<файл>#<путь>', '#<путь>' или {app, file, path}.
+   * Промис — когда слайдер закрылся: значение из y.slider.close(result) или undefined (крестик, Escape, фон).
+   */
+  open(target: string | SliderTarget): Promise<unknown>;
+  /** Закрыть слайдер, в котором открыт этот экран (и вложенные в него); result получит открывший. */
+  close(result?: unknown): void;
+}
+
+/** Ширина модального окна (Ин-108): sm — 400 px, md — 480 px (y-dialog кита), lg — 760 px (y-dialog--lg). */
+export interface ModalOptions { width?: 'sm' | 'md' | 'lg' }
+
+export interface ScreenModal {
+  /** Хозяин умеет модальные окна (прислал yadro.slider.host с modals). Нет — открывайте окно кита у себя. */
+  readonly supported: boolean;
+  /** Этот экран открыт в модальном окне. */
+  readonly inside: boolean;
+  /**
+   * Открыть экран в модальном окне по центру всего окна: '/a/<код>/<файл>#<путь>', '#<путь>' или {app, file, path}.
+   * Высота — по содержимому экрана. Промис — когда окно закрылось: значение из y.modal.close(result) или undefined
+   * (Escape, фон).
+   */
+  open(target: string | SliderTarget, opts?: ModalOptions): Promise<unknown>;
+  /** Закрыть модальное окно, в котором открыт этот экран (и всё над ним); result получит открывший. */
+  close(result?: unknown): void;
 }
 
 export interface Screen {
@@ -90,13 +127,28 @@ export interface Screen {
   navigate(path: string): void;
   open(record: string): void;
   toast(text: string, kind?: 'info' | 'error'): void;
+  /**
+   * Скачать текстовый файл, собранный экраном (Ин-107): у рамки экрана нет allow-downloads, файл сохраняет хозяин.
+   * Имя — .csv или .txt, текст — до 5 МБ. Хозяин без поддержки слайдеров (slider.supported = false) файл не сохранит.
+   */
+  download(name: string, text: string): void;
   /** Экран перешёл внутри себя: путь — в адресную строку хозяина (Ин-68). */
   path(path: string): void;
   height(px: number): void;
   /** Начальный внутренний путь — из «#» адреса экрана. */
   readonly startPath: string;
   readonly dark: boolean;
+  /** Слайдер поверх всего окна (Ин-107): карточка из списка, вложенная карточка из карточки. */
+  readonly slider: ScreenSlider;
+  /** Модальное окно по центру всего окна (Ин-108): диалоги приложения — не внутри рамки экрана. */
+  readonly modal: ScreenModal;
 }
+
+/** Результат слайдера — только данные JSON до 4000 знаков; иначе null (Ин-107). */
+const sliderResult = (v: unknown): unknown => {
+  if (v === undefined) return undefined;
+  try { const s = JSON.stringify(v); return s !== undefined && s.length <= 4000 ? JSON.parse(s) : null; } catch { return null; }
+};
 
 /** Подключить экран приложения к хозяину (интерфейс /config_core или шаблон). */
 export function connectScreen(o: ScreenOptions = {}): Screen {
@@ -104,18 +156,88 @@ export function connectScreen(o: ScreenOptions = {}): Screen {
   const post = (m: Msg) => parent.postMessage(m, '*');
   const holder = sessionHolder((nonce) => post({ type: 'yadro.screen-session.request', nonce }));
   let dark = false;
+  // Без белой вспышки: хозяин держит рамку скрытой, пока экран не нарисован в своей теме. Тему хозяин кладёт в адрес
+  // рамки (?yadro-theme=dark) — экран ставит её сразу, до первой отрисовки; иначе ждёт yadro.theme. После темы и двух
+  // кадров — yadro.painted: хозяин показывает рамку.
+  let painted = false;
+  const paint = () => {
+    if (painted) return;
+    painted = true;
+    // Два кадра; невидимую рамку браузер может не рисовать (rAF стоит) — тогда через 50 мс.
+    let sent = false;
+    const go = () => { if (!sent) { sent = true; post({ type: 'yadro.painted' }); } };
+    if (typeof requestAnimationFrame === 'function') requestAnimationFrame(() => requestAnimationFrame(go));
+    setTimeout(go, 50);
+  };
+  try {
+    const t = new URLSearchParams(location.search).get('yadro-theme');
+    if (t === 'dark' || t === 'light') { dark = t === 'dark'; setDark(dark); o.onTheme?.(dark); }
+  } catch { /* без подсказки — тема придёт сообщением */ }
+  const hinted = document.documentElement.dataset.theme === 'dark' || document.documentElement.dataset.theme === 'light';
+  // Слайдеры (Ин-107): хозяин говорит, умеет ли он их и на какой глубине этот экран, — до первой сессии.
+  let sliderHost = false;
+  let modalHost = false;
+  let inModal = false;
+  let depth = 0;
+  let sliderSeq = 0;
+  const waiting = new Map<string, (r: unknown) => void>();
   window.addEventListener('message', (e) => {
     if (e.source !== parent || !isMsg(e.data)) return;
     const m = e.data;
     if (m.type === 'yadro.screen-session' && typeof m.token === 'string') holder.set({ token: m.token, expiresAt: String(m.expiresAt), api: String(m.api), nonce: String(m.nonce) });
-    else if (m.type === 'yadro.theme') { dark = m.dark === true; setDark(dark); o.onTheme?.(dark); }
+    else if (m.type === 'yadro.theme') { dark = m.dark === true; setDark(dark); o.onTheme?.(dark); paint(); }
     else if (m.type === 'yadro.path' && typeof m.path === 'string') o.onPath?.(m.path);
+    else if (m.type === 'yadro.slider.host' && typeof m.depth === 'number') {
+      sliderHost = true; depth = Math.max(0, Math.floor(m.depth));
+      modalHost = m.modals === true; inModal = m.modal === true && depth > 0;
+    } else if ((m.type === 'yadro.slider.closed' || m.type === 'yadro.modal.closed') && typeof m.id === 'string') {
+      const done = waiting.get(m.id);
+      if (!done) return;
+      waiting.delete(m.id);
+      const r = sliderResult(m.result);
+      done(r);
+      if (m.type === 'yadro.slider.closed') o.onSliderClose?.(r);
+    }
   });
+  // Escape в слайдере или модальном окне закрывает его, если его не забрал экран: открытый список кита, окно <dialog>,
+  // своя отмена (preventDefault) — например, отмена правки поля.
+  window.addEventListener('keydown', (e) => {
+    if (e.key !== 'Escape' || depth < 1 || e.defaultPrevented || document.querySelector('dialog[open]')) return;
+    post({ type: inModal ? 'yadro.modal.close' : 'yadro.slider.close' });
+  });
+  const here = /^\/apps\/([a-z][a-z0-9]{1,15})\/ui\/(.*)$/.exec(location.pathname);
+  /** Просьба открыть слайдер или модальное окно: цель — как у Ин-107, хозяин всё проверит сам. */
+  const ask = (kind: 'slider' | 'modal', target: string | SliderTarget, extra: Msg = {}): Promise<unknown> => {
+    let t: SliderTarget;
+    if (typeof target === 'string') {
+      const a = /^\/a\/([a-z][a-z0-9]{1,15})\/([^#]*)(?:#(.*))?$/.exec(target);
+      t = a ? { app: a[1], file: a[2], path: a[3] ?? '' } : { path: target.replace(/^#/, '') };
+    } else t = target;
+    const id = `o${++sliderSeq}`;
+    let file = t.file ?? (t.app && t.app !== here?.[1] ? '' : (here?.[2] ?? ''));
+    try { file = decodeURIComponent(file); } catch { /* как есть: хозяин проверит */ }
+    post({ ...extra, type: `yadro.${kind}.open`, id, app: t.app ?? here?.[1] ?? '', file, path: t.path ?? '' });
+    return new Promise((resolve) => waiting.set(id, resolve));
+  };
+  const slider: ScreenSlider = {
+    get supported() { return sliderHost; },
+    get depth() { return depth; },
+    open: (target) => ask('slider', target),
+    close(result) { if (depth > 0 && !inModal) post({ type: 'yadro.slider.close', result: sliderResult(result) }); },
+  };
+  const modal: ScreenModal = {
+    get supported() { return modalHost; },
+    get inside() { return inModal; },
+    open: (target, opts = {}) => ask('modal', target, { width: opts.width ?? 'md' }),
+    close(result) { if (inModal) post({ type: 'yadro.modal.close', result: sliderResult(result) }); },
+  };
   if (o.autoHeight !== false && typeof ResizeObserver !== 'undefined') {
     const send = () => post({ type: 'yadro.height', px: Math.ceil(document.documentElement.scrollHeight) });
     new ResizeObserver(send).observe(document.documentElement);
   }
-  post({ type: 'yadro.ready' });
+  // paint: true — экран сам скажет yadro.painted (хозяин без этого показывает рамку по load).
+  post({ type: 'yadro.ready', paint: true });
+  if (hinted) paint();
   const { api, json } = client(holder.get, holder.renew);
   let start = '';
   try { start = decodeURI(location.hash.replace(/^#/, '')); } catch { start = ''; }
@@ -124,10 +246,13 @@ export function connectScreen(o: ScreenOptions = {}): Screen {
     navigate: (path) => post({ type: 'yadro.navigate', path }),
     open: (record) => post({ type: 'yadro.open', record }),
     toast: (text, kind = 'info') => post({ type: 'yadro.toast', text, kind }),
+    download: (name, text) => post({ type: 'yadro.download', name, text }),
     path: (path) => post({ type: 'yadro.path', path }),
     height: (px) => post({ type: 'yadro.height', px }),
     startPath: start.startsWith('/') ? start : '/',
     get dark() { return dark; },
+    slider,
+    modal,
   };
 }
 
@@ -218,7 +343,7 @@ export function connectShell(o: ShellOptions = {}): Shell {
     if (e.source === parent) {
       if (m.type === 'yadro.shell-session' && typeof m.token === 'string') holder.set({ token: m.token, expiresAt: String(m.expiresAt), api: String(m.api), nonce: String(m.nonce) });
       else if (m.type === 'yadro.location' && typeof m.path === 'string') { loc = m.path; o.onLocation?.(loc); }
-      else if (m.type === 'yadro.theme') { dark = m.dark === true; setDark(dark); o.onTheme?.(dark); for (const f of frames.values()) f.theme(dark); }
+      else if (m.type === 'yadro.theme') { dark = m.dark === true; setDark(dark); o.onTheme?.(dark); for (const f of frames.values()) f.theme(dark); for (const l of stack) if (l.kind === 'modal') l.scrim.style.background = modalScrim(); }
       else if (m.type === 'yadro.app-session') {
         const f = frames.get(String(m.ref));
         if (!f || f.app !== m.app) return;
@@ -235,7 +360,147 @@ export function connectShell(o: ShellOptions = {}): Shell {
   // Просьбы шаблона — с меткой текущей сессии интерфейса (Ин-66): без неё страница ядра их отбрасывает.
   const ask = (m: Msg) => { void holder.get().then((s) => post({ ...m, nonce: holder.current?.nonce ?? s.nonce })); };
 
-  const mountScreen = (el: HTMLElement, mo: MountOptions): MountedScreen => {
+  // ── Слайдеры (Ин-107) ──────────────────────────────────────────────────────
+  // Экран просит открыть экран приложения в слайдере: панель справа поверх всего окна шаблона (рамка шаблона — во всё
+  // окно), внутри — такая же рамка экрана, как у mountScreen, с той же песочницей и своей сессией экрана. Слайдеры
+  // складываются стопкой: ширина — до 864 px и не больше 60 % окна (владелец 09.12: списки в карточке тесно; было 648 px / 45 %), вложенный — уже нижнего
+  // на шаг, нижний виден слева от него. Закрыть — крестик, Escape, клик
+  // по фону; открывший экран получает yadro.slider.closed.
+  //
+  // Модальные окна (Ин-108) — в той же стопке: окно кита (y-dialog) по центру всего окна шаблона, фон — как у диалога
+  // кита (светлая или тёмная пелена с размытием), высота — по содержимому экрана, до 85 % окна (до 760 px — 90 %).
+  interface Layer { kind: 'slider' | 'modal'; ref: string; opener: string; layer: HTMLDivElement; scrim: HTMLDivElement; panel: HTMLDivElement; x: HTMLButtonElement | null; screen: MountedScreen & { refit(): void }; notify(r: unknown): void; back(): void }
+  const stack: Layer[] = [];
+  const MAX_SLIDERS = 8;
+  const narrow = () => innerWidth < 760;
+  const css = (e: HTMLElement | SVGElement, v: Record<string, string>) => { for (const [k, x] of Object.entries(v)) e.style.setProperty(k, x); };
+  /** Ширина слайдера i (0 — нижний): min(864 px, 60 % окна), каждый вложенный — на 48 px уже, не уже 360 px. */
+  const width = (i: number) => Math.max(Math.min(360, innerWidth), Math.min(864, Math.round(innerWidth * 0.6)) - i * 48);
+  const reduced = () => typeof matchMedia === 'function' && matchMedia('(prefers-reduced-motion: reduce)').matches;
+  const MODAL_W = { sm: 400, md: 480, lg: 760 } as const;
+  const modalScrim = () => (dark ? 'rgba(0, 0, 0, .5)' : 'rgba(255, 255, 255, .6)');
+  const modalCap = () => Math.round(innerHeight * (narrow() ? 0.9 : 0.85));
+  const layout = () => stack.forEach((s, i) => {
+    if (s.kind === 'modal') { css(s.panel, { top: narrow() ? '5vh' : '10vh' }); s.screen.refit(); return; }
+    i = stack.slice(0, i).filter((l) => l.kind === 'slider').length;
+    css(s.panel, narrow() ? { left: '0', width: 'auto', top: '52px', 'border-radius': '16px 16px 0 0' } : { left: 'auto', width: `${width(i)}px`, top: '0', 'border-radius': '16px 0 0 16px' });
+    if (s.x) css(s.x, narrow() ? { right: '8px', top: '8px' } : { right: `${width(i) + 12}px`, top: '16px' });
+  });
+  addEventListener('resize', layout);
+  document.addEventListener('keydown', (e) => { if (e.key === 'Escape' && stack.length && !e.defaultPrevented) closeFrom(stack.length - 1); });
+  /** Закрыть слайдер i и все над ним; результат — только тому, кто открыл слайдер i. */
+  function closeFrom(i: number, result?: unknown): void {
+    while (stack.length > i) {
+      const s = stack.pop() as Layer;
+      s.screen.destroy();
+      const gone = () => s.layer.remove();
+      if (reduced() || typeof s.panel.animate !== 'function') gone();
+      else s.panel.animate(s.kind === 'modal' ? [{ transform: 'none', opacity: 1 }, { transform: 'scale(.97)', opacity: 0 }] : [{ transform: 'none', opacity: 1 }, { transform: 'translateX(48px)', opacity: 0 }], { duration: s.kind === 'modal' ? 120 : 160, easing: 'ease-in' }).finished.then(gone, gone);
+      s.notify(stack.length === i ? result : undefined);
+      if (stack.length === i) s.back();
+    }
+  }
+  function openSlider(from: { ref: string; mo: MountOptions; notify(r: unknown): void; back(): void }, app: string, file: string, path: string): void {
+    const i = stack.length;
+    const layer = document.createElement('div');
+    css(layer, { position: 'fixed', inset: '0', 'z-index': `calc(var(--y-z-drawer, 1100) + ${i})` });
+    const scrim = document.createElement('div');
+    css(scrim, { position: 'absolute', inset: '0', background: 'var(--y-color-scrim, rgba(0, 0, 0, .4))', '-webkit-backdrop-filter': 'blur(3px)', 'backdrop-filter': 'blur(3px)' });
+    const panel = document.createElement('div');
+    panel.setAttribute('role', 'dialog');
+    panel.setAttribute('aria-modal', 'true');
+    css(panel, { position: 'absolute', right: '0', bottom: '0', overflow: 'hidden', background: 'var(--y-color-bg-canvas, #fff)', 'border-left': '1px solid var(--y-color-border, rgba(0, 0, 0, .1))', 'box-shadow': 'var(--y-shadow-lg, 0 12px 40px rgba(20, 30, 60, .16))' });
+    const x = document.createElement('button');
+    x.type = 'button';
+    x.setAttribute('aria-label', 'Закрыть');
+    x.title = 'Закрыть';
+    css(x, { position: 'absolute', width: '36px', height: '36px', padding: '0', 'border-radius': '50%', border: '1px solid var(--y-color-border, rgba(0, 0, 0, .1))', background: 'var(--y-color-bg-surface, #fff)', color: 'var(--y-color-text, #222)', cursor: 'pointer', display: 'grid', 'place-items': 'center', 'box-shadow': 'var(--y-shadow-md, 0 4px 12px rgba(0, 0, 0, .12))' });
+    const svg = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
+    svg.setAttribute('viewBox', '0 0 24 24');
+    svg.setAttribute('width', '18');
+    svg.setAttribute('height', '18');
+    svg.setAttribute('fill', 'none');
+    svg.setAttribute('stroke', 'currentColor');
+    svg.setAttribute('stroke-width', '2');
+    svg.setAttribute('stroke-linecap', 'round');
+    const d = document.createElementNS('http://www.w3.org/2000/svg', 'path');
+    d.setAttribute('d', 'M18 6 6 18M6 6l12 12');
+    svg.append(d);
+    x.append(svg);
+    layer.append(scrim, panel, x);
+    document.body.append(layer);
+    const self = (): number => stack.findIndex((s) => s.layer === layer);
+    scrim.addEventListener('click', () => { const k = self(); if (k >= 0) closeFrom(k); });
+    x.addEventListener('click', () => { const k = self(); if (k >= 0) closeFrom(k); });
+    // Переход из слайдера (запись, другой раздел) — закрыть все слайдеры и перейти, как перешёл бы открывший экран.
+    const all = <T>(f?: (v: T) => void) => (v: T) => { closeFrom(0); f?.(v); };
+    const sub: MountOptions = {
+      app, file, path, mode: 'fill', title: from.mo.title ?? app,
+      onOpen: all(from.mo.onOpen), onNavigate: all(from.mo.onNavigate), onToast: from.mo.onToast,
+      onError: (code, reason) => { panel.textContent = reason === 'paused' ? 'Приложение на паузе: экран недоступен.' : `Экран не открылся: ${code}`; css(panel, { padding: '24px' }); },
+    };
+    const screen = mountAt(panel, sub, i + 1);
+    screen.frame.addEventListener('load', () => screen.frame.focus(), { once: true });
+    stack.push({ kind: 'slider', ref: screen.ref, opener: from.ref, layer, scrim, panel, x, screen, notify: from.notify, back: from.back });
+    layout();
+    if (!reduced() && typeof panel.animate === 'function') panel.animate([{ transform: 'translateX(48px)', opacity: 0 }, { transform: 'none', opacity: 1 }], { duration: 220, easing: 'cubic-bezier(.2, 0, 0, 1)' });
+  }
+
+  /** Модальное окно (Ин-108): рамка экрана в окне кита по центру всего окна шаблона, высота — по экрану. */
+  function openModal(from: { ref: string; mo: MountOptions; notify(r: unknown): void; back(): void }, app: string, file: string, path: string, w: keyof typeof MODAL_W): void {
+    const i = stack.length;
+    const layer = document.createElement('div');
+    css(layer, { position: 'fixed', inset: '0', 'z-index': `calc(var(--y-z-drawer, 1100) + ${i})` });
+    // Пелена — как ::backdrop у y-dialog кита: переменные туда не наследуются, поэтому цвета прямо здесь.
+    const scrim = document.createElement('div');
+    css(scrim, { position: 'absolute', inset: '0', background: modalScrim(), '-webkit-backdrop-filter': 'blur(3px)', 'backdrop-filter': 'blur(3px)' });
+    const panel = document.createElement('div');
+    panel.setAttribute('role', 'dialog');
+    panel.setAttribute('aria-modal', 'true');
+    css(panel, { position: 'absolute', left: '0', right: '0', top: narrow() ? '5vh' : '10vh', margin: '0 auto', width: `min(${MODAL_W[w]}px, calc(100vw - 32px))`, overflow: 'hidden', visibility: 'hidden', background: 'var(--y-color-bg-canvas, #fff)', color: 'var(--y-color-text, #222)', border: '1px solid var(--y-color-border, rgba(0, 0, 0, .1))', 'border-radius': 'var(--y-radius-xl, 16px)', 'box-shadow': 'var(--y-shadow-lg, 0 12px 40px rgba(20, 30, 60, .16))' });
+    layer.append(scrim, panel);
+    document.body.append(layer);
+    const self = (): number => stack.findIndex((s) => s.layer === layer);
+    scrim.addEventListener('click', () => { const k = self(); if (k >= 0) closeFrom(k); });
+    // Показать окно, когда экран сообщил высоту (или через 600 мс — экран без авто-высоты): без прыжка с 400 px.
+    let shown = false;
+    const show = () => {
+      if (shown || self() < 0) return;
+      shown = true;
+      css(panel, { visibility: 'visible' });
+      screen.frame.focus();
+      if (!reduced() && typeof panel.animate === 'function') panel.animate([{ transform: 'scale(.97)', opacity: 0 }, { transform: 'none', opacity: 1 }], { duration: 160, easing: 'cubic-bezier(.2, 0, 0, 1)' });
+    };
+    setTimeout(show, 600);
+    const all = <T>(f?: (v: T) => void) => (v: T) => { closeFrom(0); f?.(v); };
+    const sub: MountOptions = {
+      app, file, path, mode: 'auto', title: from.mo.title ?? app,
+      onOpen: all(from.mo.onOpen), onNavigate: all(from.mo.onNavigate), onToast: from.mo.onToast,
+      onError: (code, reason) => { panel.textContent = reason === 'paused' ? 'Приложение на паузе: экран недоступен.' : `Экран не открылся: ${code}`; css(panel, { padding: '24px' }); show(); },
+    };
+    const screen = mountAt(panel, sub, i + 1, { modal: true, cap: modalCap, onHeight: show });
+    screen.frame.addEventListener('load', () => screen.frame.focus(), { once: true });
+    stack.push({ kind: 'modal', ref: screen.ref, opener: from.ref, layer, scrim, panel, x: null, screen, notify: from.notify, back: from.back });
+  }
+
+  /** Сохранить текстовый файл экрана (Ин-107): только .csv и .txt, до 5 МБ, не чаще раза в секунду на рамку. */
+  const saveFile = (name: unknown, text: unknown) => {
+    if (typeof name !== 'string' || typeof text !== 'string' || name.length > 120 || text.length > 5_000_000) return;
+    const ext = /^[^\\/:*?"<>|\u0000-\u001f]+\.(csv|txt)$/i.exec(name)?.[1]?.toLowerCase();
+    if (!ext) return;
+    const url = URL.createObjectURL(new Blob([text], { type: ext === 'csv' ? 'text/csv;charset=utf-8' : 'text/plain;charset=utf-8' }));
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = name;
+    document.body.append(a);
+    a.click();
+    a.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 10_000);
+  };
+
+  const mountScreen = (el: HTMLElement, mo: MountOptions): MountedScreen => mountAt(el, mo, 0);
+  /** modal — экран в модальном окне (Ин-108): высота рамки — до cap(), о каждой высоте — onHeight. */
+  function mountAt(el: HTMLElement, mo: MountOptions, depth: number, inModal?: { modal: true; cap(): number; onHeight(): void }): MountedScreen & { ref: string; refit(): void } {
     const file = (mo.file ?? '').replace(/^\//, '');
     if (!APP.test(mo.app) || !fileOk(file)) throw new Error(`mountScreen: неверный код приложения или файл экрана: ${mo.app} ${mo.file ?? ''}`);
     const ref = `s${++seq}`;
@@ -245,11 +510,50 @@ export function connectShell(o: ShellOptions = {}): Shell {
     let session: Omit<Session, 'nonce'> | null = null;
     let issuedAt = 0;
     let dead = false;
+    let lastFile = 0;
+    let lastPx = 0;
+    // Без белой вспышки: рамка невидима (место в раскладке держит), пока экран не нарисован в своей теме —
+    // yadro.painted, у старых экранов — load; через 150 мс — спиннер кита на фоне хозяина, через 3 с — показать всё равно.
+    let paintAware = false;
+    let revealed = false;
+    let spin: HTMLElement | null = null;
+    let spinTimer: ReturnType<typeof setTimeout> | undefined;
+    let failTimer: ReturnType<typeof setTimeout> | undefined;
+    let loadTimer: ReturnType<typeof setTimeout> | undefined;
+    const unspin = () => { clearTimeout(spinTimer); clearTimeout(failTimer); clearTimeout(loadTimer); spin?.remove(); spin = null; };
+    const reveal = () => {
+      if (revealed || dead) return;
+      revealed = true;
+      unspin();
+      frame.style.removeProperty('visibility');
+      // Слайдер и окно фокусируют рамку по load — скрытая фокус не берёт, поэтому ещё раз при показе (только верхний слой).
+      if (depth > 0 && stack[stack.length - 1]?.ref === ref) frame.focus();
+      if (!reduced() && typeof frame.animate === 'function') frame.animate([{ opacity: 0 }, { opacity: 1 }], { duration: 120, easing: 'ease-out' });
+    };
+    const veil = () => {
+      revealed = false;
+      paintAware = false;
+      unspin();
+      frame.style.visibility = 'hidden';
+      spinTimer = setTimeout(() => {
+        if (revealed || dead) return;
+        if (getComputedStyle(el).position === 'static') el.style.position = 'relative';
+        spin = document.createElement('div');
+        spin.setAttribute('aria-hidden', 'true');
+        css(spin, { position: 'absolute', left: '50%', top: mo.mode === 'fill' ? '50%' : `${Math.min(80, Math.max(16, (frame.offsetHeight || 200) / 2 - 12))}px`, width: '24px', height: '24px', margin: '-12px 0 0 -12px', 'box-sizing': 'border-box', 'border-radius': '50%', border: '2px solid var(--y-color-border, rgba(128, 128, 128, .3))', 'border-top-color': 'var(--y-color-accent, #2563eb)', 'pointer-events': 'none' });
+        el.appendChild(spin);
+        spin.animate?.([{ transform: 'rotate(0deg)' }, { transform: 'rotate(360deg)' }], { duration: 800, iterations: Infinity });
+      }, 150);
+      failTimer = setTimeout(reveal, 3000);
+    };
+    const fit = () => { if (lastPx) frame.style.height = `${inModal ? Math.min(lastPx, inModal.cap()) : lastPx}px`; };
     const child = () => frame.contentWindow;
     const toChild = (m: Msg) => child()?.postMessage(m, '*');
     // Сессия — только первому документу рамки (Ин-13): перешедший документ её не получает, рамка пересоздаётся.
+    // Перед сессией — что хозяин умеет слайдеры и глубина экрана (Ин-107): экран знает это к ready.
     const send = () => {
       if (loads > 1) return;
+      toChild({ type: 'yadro.slider.host', depth, modals: true, ...(inModal ? { modal: true } : {}) });
       if (session) toChild({ type: 'yadro.screen-session', ...session, nonce });
       toChild({ type: 'yadro.theme', dark });
     };
@@ -262,13 +566,20 @@ export function connectShell(o: ShellOptions = {}): Shell {
       frame.className = `y-frame${mo.mode === 'fill' ? ' y-frame--fill' : ''}`;
       frame.style.border = '0';
       frame.style.width = '100%';
-      frame.style.height = mo.mode === 'fill' ? '100%' : '400px';
-      frame.src = `/apps/${mo.app}/ui/${file.split('/').map(encodeURIComponent).join('/')}${inner && innerOk(inner) ? `#${encodeURI(inner)}` : ''}`;
+      frame.style.height = mo.mode === 'fill' ? '100%' : `${lastPx ? (inModal ? Math.min(lastPx, inModal.cap()) : lastPx) : (inModal ? 200 : 400)}px`;
+      if (inModal) frame.style.display = 'block';
+      frame.style.colorScheme = dark ? 'dark' : 'light';
+      // Тема — в адресе рамки: экран ставит её до первой отрисовки (сервер ядра запрос не смотрит).
+      frame.src = `/apps/${mo.app}/ui/${file.split('/').map(encodeURIComponent).join('/')}?yadro-theme=${dark ? 'dark' : 'light'}${inner && innerOk(inner) ? `#${encodeURI(inner)}` : ''}`;
       loads = 0;
+      veil();
       frame.addEventListener('load', () => {
         loads += 1;
-        if (loads === 1) send();
-        else { el.removeChild(frame); make(''); }
+        if (loads === 1) {
+          send();
+          // Старый экран (без yadro.painted) — показать по load через пару кадров; сообщение ready приходит раньше load.
+          loadTimer = setTimeout(() => { if (!paintAware) reveal(); }, 100);
+        } else { el.removeChild(frame); make(''); }
       });
       el.appendChild(frame);
     };
@@ -282,29 +593,64 @@ export function connectShell(o: ShellOptions = {}): Shell {
         nonce = crypto.randomUUID();
         send();
       },
-      fail: (code, reason) => mo.onError?.(code, reason),
-      theme: (d) => toChild({ type: 'yadro.theme', dark: d }),
+      // Сбой сессии — рамку показываем (reveal снимает и спиннер): экран без yadro.painted иначе остался бы скрытым.
+      fail: (code, reason) => { reveal(); unspin(); mo.onError?.(code, reason); },
+      theme: (d) => { frame.style.colorScheme = d ? 'dark' : 'light'; toChild({ type: 'yadro.theme', dark: d }); },
       onMsg(m) {
         if (loads > 1) return;
-        if (m.type === 'yadro.ready') { if (loads === 0) send(); }
+        if (m.type === 'yadro.ready') { if (m.paint === true) paintAware = true; if (loads === 0) send(); }
+        else if (m.type === 'yadro.painted') reveal();
         else if (m.type === 'yadro.screen-session.request') {
           if (m.nonce !== nonce) return;
           if (Date.now() - issuedAt < 5000) send(); else request();
         } else if (m.type === 'yadro.open' && typeof m.record === 'string') mo.onOpen?.(m.record);
         else if (m.type === 'yadro.navigate' && typeof m.path === 'string') { const p = screenPath(m.path); if (p) mo.onNavigate?.(p); }
         else if (m.type === 'yadro.toast' && typeof m.text === 'string') mo.onToast?.(m.text.slice(0, 300), m.kind === 'error' ? 'error' : 'info');
-        else if (m.type === 'yadro.height' && typeof m.px === 'number' && mo.mode !== 'fill') frame.style.height = `${Math.min(10_000, Math.max(100, Math.round(m.px)))}px`;
+        else if (m.type === 'yadro.height' && typeof m.px === 'number' && Number.isFinite(m.px) && mo.mode !== 'fill') {
+          lastPx = Math.min(10_000, Math.max(inModal ? 60 : 100, Math.round(m.px)));
+          fit();
+          inModal?.onHeight();
+        }
         else if (m.type === 'yadro.path' && typeof m.path === 'string' && innerOk(m.path)) mo.onPath?.(m.path);
+        else if ((m.type === 'yadro.slider.open' || m.type === 'yadro.modal.open') && typeof m.id === 'string' && m.id.length <= 40) {
+          // Открывает только верхний экран: под открытым слайдером или окном экран не может подложить свой (Ин-107, Ин-108).
+          const top = stack[stack.length - 1];
+          if ((top ? top.ref !== ref : depth !== 0) || stack.length >= MAX_SLIDERS) return;
+          const app = typeof m.app === 'string' ? m.app : '';
+          const f = typeof m.file === 'string' ? m.file.replace(/^\//, '') : '';
+          const p = typeof m.path === 'string' ? m.path : '';
+          if (!APP.test(app) || !fileOk(f) || (p !== '' && !innerOk(p))) return;
+          const id = m.id;
+          const isModal = m.type === 'yadro.modal.open';
+          const from = {
+            ref, mo,
+            notify: (r: unknown) => { if (!dead && loads <= 1) toChild({ type: isModal ? 'yadro.modal.closed' : 'yadro.slider.closed', id, ...(r !== undefined ? { result: r } : {}) }); },
+            back: () => { if (!dead) frame.focus(); },
+          };
+          if (isModal) openModal(from, app, f, p, m.width === 'sm' || m.width === 'lg' ? m.width : 'md');
+          else openSlider(from, app, f, p);
+        } else if ((m.type === 'yadro.slider.close' || m.type === 'yadro.modal.close') && depth > 0) {
+          // Закрыть себя: слайдер — только слайдером, окно — только окном.
+          const k = stack.findIndex((s) => s.ref === ref);
+          if (k >= 0 && stack[k]?.kind === (m.type === 'yadro.modal.close' ? 'modal' : 'slider')) closeFrom(k, sliderResult(m.result));
+        } else if (m.type === 'yadro.download' && Date.now() - lastFile > 1000) { lastFile = Date.now(); saveFile(m.name, m.text); }
       },
     });
     make(mo.path ?? '');
     request();
     return {
+      ref,
+      refit: fit,
       get frame() { return frame; },
       setPath: (p) => toChild({ type: 'yadro.path', path: p }),
-      destroy() { dead = true; frames.delete(ref); frame.remove(); },
+      destroy() {
+        // Слайдеры, открытые этим экраном, закрываются вместе с ним.
+        const k = stack.findIndex((s) => s.opener === ref);
+        if (k >= 0) closeFrom(k);
+        dead = true; unspin(); frames.delete(ref); frame.remove();
+      },
     };
-  };
+  }
 
   return {
     ready: holder.get().then(() => undefined), api, json,

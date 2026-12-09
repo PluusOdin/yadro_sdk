@@ -1,11 +1,11 @@
-# @yadro/sdk 0.21.0
+# @yadro/sdk 0.27.0
 
 SDK приложений и шаблонов интерфейса «Ядра». Версия SDK — версия ядра, под которое он выпущен. Исходник живёт в репозитории ядра (`yadro_base/sdk/`), сюда выпускается командой `npm run sdk:release` ядра — не правьте файлы здесь.
 
 ## Установка
 
 ```bash
-npm i -D https://github.com/PluusOdin/yadro_sdk/archive/refs/tags/v0.21.0.tar.gz
+npm i -D https://github.com/PluusOdin/yadro_sdk/archive/refs/tags/v0.27.0.tar.gz
 ```
 
 Архив тега, а не `github:…`: lock-файл не зависит от SSH-ключей, и `npm ci` в GitHub Actions проходит без доступа к git.
