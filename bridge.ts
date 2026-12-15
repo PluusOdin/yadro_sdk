@@ -128,10 +128,22 @@ export interface Screen {
   open(record: string): void;
   toast(text: string, kind?: 'info' | 'error'): void;
   /**
-   * Скачать текстовый файл, собранный экраном (Ин-107): у рамки экрана нет allow-downloads, файл сохраняет хозяин.
-   * Имя — .csv или .txt, текст — до 5 МБ. Хозяин без поддержки слайдеров (slider.supported = false) файл не сохранит.
+   * Скачать файл, собранный экраном (Ин-107, Ин-111): у рамки экрана нет allow-downloads, файл сохраняет хозяин.
+   * Белый список без макросов, архивов, скриптов и HTML: csv, txt, docx, xlsx, pptx, pdf, odt, ods, xml, json,
+   * png, jpg, jpeg, webp, gif. Текст, Blob или байты до 15 МБ.
    */
-  download(name: string, text: string): void;
+  download(name: string, data: string | Uint8Array | ArrayBuffer | Blob): void;
+  /**
+   * Скачать файл записи ядра по его ID (Ин-111): хозяин забирает /api/v1/files/:id сессией этого экрана
+   * (проверяются права и сотрудника, и приложения) и сохраняет файл разрешённого формата.
+   * Имя берётся из Content-Disposition ответа; fallbackName используется, если заголовка нет.
+   */
+  downloadFile(fileId: string, fallbackName?: string): void;
+  /**
+   * Печать / сохранение в PDF документа приложения (Ин-111): HTML очищается и печатается
+   * в изолированной рамке /core/print.html без скриптов и сетевого доступа (до 2 МБ).
+   */
+  print(html: string, title?: string): void;
   /** Экран перешёл внутри себя: путь — в адресную строку хозяина (Ин-68). */
   path(path: string): void;
   height(px: number): void;
@@ -246,7 +258,9 @@ export function connectScreen(o: ScreenOptions = {}): Screen {
     navigate: (path) => post({ type: 'yadro.navigate', path }),
     open: (record) => post({ type: 'yadro.open', record }),
     toast: (text, kind = 'info') => post({ type: 'yadro.toast', text, kind }),
-    download: (name, text) => post({ type: 'yadro.download', name, text }),
+    download: (name, data) => post({ type: 'yadro.download', name, text: data }),
+    downloadFile: (fileId, name) => post({ type: 'yadro.download-file', fileId, ...(name ? { name } : {}) }),
+    print: (html, title) => post({ type: 'yadro.print', html, ...(title ? { title } : {}) }),
     path: (path) => post({ type: 'yadro.path', path }),
     height: (px) => post({ type: 'yadro.height', px }),
     startPath: start.startsWith('/') ? start : '/',
@@ -309,6 +323,54 @@ const APP = /^[a-z][a-z0-9]{1,15}$/;
 /** Файл экрана в ui/ приложения (как Пр-60): пусто — вход; без «..», «.», пустых частей и кодов. */
 const fileOk = (f: string) => f === '' || (!/[\u0000-\u001f\\%]/.test(f) && f.split('/').every((x, i, a) => (x !== '' || i === a.length - 1) && x !== '..' && x !== '.'));
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+/** Разрешённые форматы для скачивания из экранов приложений (Ин-111): без исполняемых, архивов, макросов, HTML и SVG. */
+export const SAFE_DOWNLOAD_TYPES: Readonly<Record<string, string>> = {
+  csv: 'text/csv;charset=utf-8',
+  txt: 'text/plain;charset=utf-8',
+  docx: 'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+  xlsx: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+  pptx: 'application/vnd.openxmlformats-officedocument.presentationml.presentation',
+  pdf: 'application/pdf',
+  odt: 'application/vnd.oasis.opendocument.text',
+  ods: 'application/vnd.oasis.opendocument.spreadsheet',
+  xml: 'application/xml;charset=utf-8',
+  json: 'application/json;charset=utf-8',
+  png: 'image/png',
+  jpg: 'image/jpeg',
+  jpeg: 'image/jpeg',
+  webp: 'image/webp',
+  gif: 'image/gif',
+};
+const MAX_DOWNLOAD_BYTES = 15_000_000;
+const MAX_PRINT_CHARS = 2_000_000;
+
+const UNSAFE_NAME_CHARS = /[\\/:*?"<>|\u0000-\u001f\u0080-\u009f\u00ad\u034f\u061c\u180e\u200b-\u200f\u2060-\u2064\u2028\u2029\u202a-\u202e\u2066-\u2069\ufeff]/;
+
+/**
+ * Имя файла записи, пришедшее от ядра (Content-Disposition): ядро хранит имя как загрузили, поэтому кавычки и двоеточия
+ * в нём обычны («Договор ООО "Ромашка".pdf»). Такие знаки заменяются на «_», а не отклоняют скачивание (ревью 15.12);
+ * формат по-прежнему проверяет parseSafeDownloadName.
+ */
+export function coreFileName(raw: string): string {
+  return raw.replace(new RegExp(UNSAFE_NAME_CHARS.source, 'g'), '_');
+}
+
+/** Проверить и нормализовать имя файла для скачивания (Ин-111): обрезает длинные имена с сохранением расширения. */
+export function parseSafeDownloadName(raw: unknown): { name: string; ext: string; mime: string } | null {
+  if (typeof raw !== 'string') return null;
+  const s = raw.trim();
+  // Пути, знаки, запрещённые в именах файлов, управляющие и знаки направления письма (подмена «…fdp.exe» на вид).
+  if (!s || UNSAFE_NAME_CHARS.test(s)) return null;
+  const dot = s.lastIndexOf('.');
+  if (dot <= 0 || dot === s.length - 1) return null;
+  const ext = s.slice(dot + 1).toLowerCase();
+  const mime = SAFE_DOWNLOAD_TYPES[ext];
+  if (!mime) return null;
+  const base = s.slice(0, dot).trim().slice(0, Math.max(1, 120 - ext.length - 1));
+  if (!base || base === '.' || base === '..') return null;
+  return { name: `${base}.${ext}`, ext, mime };
+}
+
 /**
  * Путь из yadro.navigate экрана — как у интерфейса ядра (Ин-13, Ин-68): /r/<запись>, /o/<объект> с view и rec,
  * /a/<код>/<путь>. Остальное — null: экран не откроет сотруднику, например, заполненную форму.
@@ -483,19 +545,78 @@ export function connectShell(o: ShellOptions = {}): Shell {
     stack.push({ kind: 'modal', ref: screen.ref, opener: from.ref, layer, scrim, panel, x: null, screen, notify: from.notify, back: from.back });
   }
 
-  /** Сохранить текстовый файл экрана (Ин-107): только .csv и .txt, до 5 МБ, не чаще раза в секунду на рамку. */
-  const saveFile = (name: unknown, text: unknown) => {
-    if (typeof name !== 'string' || typeof text !== 'string' || name.length > 120 || text.length > 5_000_000) return;
-    const ext = /^[^\\/:*?"<>|\u0000-\u001f]+\.(csv|txt)$/i.exec(name)?.[1]?.toLowerCase();
-    if (!ext) return;
-    const url = URL.createObjectURL(new Blob([text], { type: ext === 'csv' ? 'text/csv;charset=utf-8' : 'text/plain;charset=utf-8' }));
+  const triggerBlobDownload = (blob: Blob, name: string) => {
+    const url = URL.createObjectURL(blob);
     const a = document.createElement('a');
     a.href = url;
     a.download = name;
     document.body.append(a);
     a.click();
     a.remove();
-    setTimeout(() => URL.revokeObjectURL(url), 10_000);
+    setTimeout(() => URL.revokeObjectURL(url), 60_000);
+  };
+  const dispositionName = (cd: string | null): string | null => {
+    if (!cd) return null;
+    const star = /filename\*\s*=\s*UTF-8''([^;\r\n]+)/i.exec(cd);
+    if (star?.[1]) { try { return decodeURIComponent(star[1].trim()); } catch { /* ignore */ } }
+    const plain = /filename\s*=\s*"?([^";\r\n]+)"?/i.exec(cd);
+    return plain?.[1]?.trim() || null;
+  };
+
+  /** Сохранить файл экрана (Ин-107, Ин-111): разрешённый формат, текст/Blob/байты до 15 МБ, не чаще раза в секунду. */
+  const saveFile = (rawName: unknown, data: unknown, onError?: (msg: string) => void) => {
+    const info = parseSafeDownloadName(rawName);
+    if (!info) { onError?.('Этот формат файла не разрешён для скачивания'); return; }
+    let blob: Blob;
+    if (typeof data === 'string') {
+      blob = new Blob([data], { type: info.mime });
+    } else if (data instanceof Blob) {
+      blob = data.type ? data : new Blob([data], { type: info.mime });
+    } else if (data instanceof Uint8Array) {
+      blob = new Blob([new Uint8Array(data)], { type: info.mime });
+    } else if (data instanceof ArrayBuffer) {
+      blob = new Blob([data], { type: info.mime });
+    } else {
+      onError?.('Неподдерживаемый тип данных для скачивания');
+      return;
+    }
+    if (blob.size > MAX_DOWNLOAD_BYTES) { onError?.('Файл слишком большой для скачивания'); return; }
+    triggerBlobDownload(blob, info.name);
+  };
+
+  /** Скачать файл записи ядра (/api/v1/files/:id) сессией экрана приложения (Ин-111). */
+  const saveCoreFile = async (
+    getSession: () => { token: string; api: string } | null,
+    refreshSession: () => Promise<{ token: string; api: string } | null>,
+    fileId: unknown,
+    fallbackName: unknown,
+    onError?: (msg: string) => void,
+  ) => {
+    if (typeof fileId !== 'string' || !UUID.test(fileId)) { onError?.('Некорректный идентификатор файла'); return; }
+    const sess = getSession();
+    if (!sess) { onError?.('Сессия экрана ещё не готова — попробуйте ещё раз'); return; }
+    const go = (s: { token: string; api: string }) => fetch(`${s.api}/files/${encodeURIComponent(fileId)}`, {
+      method: 'GET', credentials: 'omit', headers: { authorization: `Bearer ${s.token}` },
+    });
+    try {
+      let r = await go(sess);
+      if (r.status === 401) {
+        const fresh = await refreshSession();
+        if (fresh) r = await go(fresh);
+      }
+      if (!r.ok) { onError?.(r.status === 404 ? 'Файл не найден' : `Не удалось скачать файл (${r.status})`); return; }
+      const len = Number(r.headers.get('content-length') ?? 0);
+      if (Number.isFinite(len) && len > MAX_DOWNLOAD_BYTES) { onError?.('Файл слишком большой для скачивания'); return; }
+      const fromCore = dispositionName(r.headers.get('content-disposition'));
+      const rawName = fromCore ? coreFileName(fromCore) : (typeof fallbackName === 'string' ? fallbackName : '');
+      const info = parseSafeDownloadName(rawName);
+      if (!info) { onError?.('Этот формат файла не разрешён для скачивания'); return; }
+      const blob = await r.blob();
+      if (blob.size > MAX_DOWNLOAD_BYTES) { onError?.('Файл слишком большой для скачивания'); return; }
+      triggerBlobDownload(blob, info.name);
+    } catch {
+      onError?.('Не удалось скачать файл');
+    }
   };
 
   const mountScreen = (el: HTMLElement, mo: MountOptions): MountedScreen => mountAt(el, mo, 0);
@@ -511,6 +632,8 @@ export function connectShell(o: ShellOptions = {}): Shell {
     let issuedAt = 0;
     let dead = false;
     let lastFile = 0;
+    let lastPrint = 0;
+    let waitFresh: ((s: { token: string; api: string } | null) => void)[] = [];
     let lastPx = 0;
     // Без белой вспышки: рамка невидима (место в раскладке держит), пока экран не нарисован в своей теме —
     // yadro.painted, у старых экранов — load; через 150 мс — спиннер кита на фоне хозяина, через 3 с — показать всё равно.
@@ -591,6 +714,8 @@ export function connectShell(o: ShellOptions = {}): Shell {
         if (dead) return;
         session = s;
         nonce = crypto.randomUUID();
+        const ws = waitFresh; waitFresh = [];
+        for (const fn of ws) fn(s);
         send();
       },
       // Сбой сессии — рамку показываем (reveal снимает и спиннер): экран без yadro.painted иначе остался бы скрытым.
@@ -633,7 +758,26 @@ export function connectShell(o: ShellOptions = {}): Shell {
           // Закрыть себя: слайдер — только слайдером, окно — только окном.
           const k = stack.findIndex((s) => s.ref === ref);
           if (k >= 0 && stack[k]?.kind === (m.type === 'yadro.modal.close' ? 'modal' : 'slider')) closeFrom(k, sliderResult(m.result));
-        } else if (m.type === 'yadro.download' && Date.now() - lastFile > 1000) { lastFile = Date.now(); saveFile(m.name, m.text); }
+        } else if (m.type === 'yadro.download') {
+          if (Date.now() - lastFile <= 1000) return;
+          lastFile = Date.now();
+          saveFile(m.name, m.text, (msg) => mo.onToast?.(msg, 'error'));
+        } else if (m.type === 'yadro.download-file') {
+          if (Date.now() - lastFile <= 1000) return;
+          lastFile = Date.now();
+          const refresh = () => new Promise<{ token: string; api: string } | null>((resolve) => {
+            waitFresh.push(resolve);
+            request();
+            setTimeout(() => resolve(null), 5000);
+          });
+          void saveCoreFile(() => session, refresh, m.fileId, m.name, (msg) => mo.onToast?.(msg, 'error'));
+        } else if (m.type === 'yadro.print') {
+          if (typeof m.html !== 'string') return;
+          if (m.html.length > MAX_PRINT_CHARS) { mo.onToast?.('Документ слишком большой для печати', 'error'); return; }
+          if (Date.now() - lastPrint <= 1000) return;
+          lastPrint = Date.now();
+          ask({ type: 'yadro.print', html: m.html, ...(typeof m.title === 'string' ? { title: m.title.slice(0, 200) } : {}) });
+        }
       },
     });
     make(mo.path ?? '');

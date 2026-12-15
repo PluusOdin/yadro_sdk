@@ -132,7 +132,10 @@ export type RobotActionDecl =
   | { do: 'set'; values: Record<string, RobotValue> }
   | { do: 'create'; object: string; values?: Record<string, RobotValue> }
   | { do: 'op'; op: string; input?: unknown }
-  /** У робота приложения — только получателю из поля (Ро-31). */
+  /**
+   * @deprecated Шага «Уведомить» нет с ядра 0.27.0 (Ро-16): ядро отклонит пакет с ним. Сообщение сотруднику — операцией
+   * приложения «Чаты». Вариант оставлен, чтобы прежние описания компилировались.
+   */
   | { do: 'notify'; to: { field: string }; text: string };
 
 /** Робот приложения (Ро-31): описание робота клиента и id в пространстве приложения. */
