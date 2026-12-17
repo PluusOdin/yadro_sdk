@@ -25,7 +25,9 @@ interface RuleBase { id: string; object: string; message: string }
 export type Rule =
   | (RuleBase & { kind: 'check'; if?: Cond; then: Cond })
   | (RuleBase & { kind: 'frozen'; if?: Cond; fields: 'all' | string[]; allowDelete?: boolean })
-  | (RuleBase & { kind: 'limit'; link: string; where?: Cond; sum: string; max: string })
+  // limit (Пр-82): max и/или min — число или поле родителя; by — до 5 полей группировки; minWhen — условие на родителе
+  // (минимум только пока родитель под ним, например заказ подтверждён; ядро 0.35.0, core-029.md, Д-90).
+  | (RuleBase & { kind: 'limit'; link: string; by?: string[]; where?: Cond; sum: string; max?: string | number; min?: string | number; minWhen?: Cond })
   | (RuleBase & { kind: 'noOverlap'; start: string; end: string; by: string[]; where?: Cond });
 
 // ── Манифест: операции (Пр-42) ──────────────────────────────────────────────
