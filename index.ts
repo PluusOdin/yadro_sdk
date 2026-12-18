@@ -255,8 +255,14 @@ export interface HttpRequest {
 /**
  * Ответ HTTP-входа: status 200–599; из заголовков ядро пропускает content-type, cache-control, location и x-…;
  * тело — строка, байты или JSON-объект, до 1 МБ.
+ * file — вместо тела: ядро отдаёт первый файл поля «Файл» записи, которую роль приложения читает (Пр-85), без предела
+ * 1 МБ ответа функции. record — ID записи, field — ID поля; sha256 — какой файл функция проверила (64 знака hex строчными; другой — 404);
+ * status — 200 (или не задан). Без cache-control — private, no-cache.
  */
-export interface HttpResponse { status?: number; headers?: Record<string, string>; body?: string | Uint8Array | object | null }
+export interface HttpResponse {
+  status?: number; headers?: Record<string, string>; body?: string | Uint8Array | object | null;
+  file?: { record: string; field: string; sha256?: string };
+}
 
 export type HttpHandler = (request: HttpRequest, ctx: Ctx) => Promise<HttpResponse>;
 
