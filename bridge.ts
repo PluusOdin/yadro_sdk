@@ -126,6 +126,8 @@ export interface Screen {
   /** Перейти: /r/<запись>, /o/<объект>?view=&rec=, /a/<код>/<путь> (Ин-13, Ин-68). */
   navigate(path: string): void;
   open(record: string): void;
+  /** Попросить шаблон открыть внешний HTTPS-адрес по нажатию. false — команда недоступна или адрес отклонён. */
+  openExternal(url: string): boolean;
   toast(text: string, kind?: 'info' | 'error'): void;
   /**
    * Скачать файл, собранный экраном (Ин-107, Ин-111): у рамки экрана нет allow-downloads, файл сохраняет хозяин.
@@ -162,6 +164,16 @@ const sliderResult = (v: unknown): unknown => {
   try { const s = JSON.stringify(v); return s !== undefined && s.length <= 4000 ? JSON.parse(s) : null; } catch { return null; }
 };
 
+/** Ин-116. Внешний HTTPS-адрес. Проверяется повторно у хозяина рамки. */
+export function externalHref(raw: unknown, ownOrigin: string): string | null {
+  if (typeof raw !== 'string' || raw.length > 8192 || !/^https:\/\//i.test(raw) || /[\u0000-\u0020\\\u007f]/.test(raw)) return null;
+  try {
+    const url = new URL(raw);
+    if (url.protocol !== 'https:' || url.username || url.password || url.origin === ownOrigin) return null;
+    return url.href;
+  } catch { return null; }
+}
+
 /** Подключить экран приложения к хозяину (интерфейс /config_core или шаблон). */
 export function connectScreen(o: ScreenOptions = {}): Screen {
   const parent = window.parent;
@@ -187,6 +199,20 @@ export function connectScreen(o: ScreenOptions = {}): Screen {
   } catch { /* без подсказки — тема придёт сообщением */ }
   const hinted = document.documentElement.dataset.theme === 'dark' || document.documentElement.dataset.theme === 'light';
   // Слайдеры (Ин-107): хозяин говорит, умеет ли он их и на какой глубине этот экран, — до первой сессии.
+  let externalHost = false;
+  const openExternal = (url: string) => {
+    const href = externalHref(url, location.origin);
+    if (!externalHost || !href || !holder.current || !navigator.userActivation?.isActive) return false;
+    post({ type: 'yadro.external', href, nonce: holder.current.nonce });
+    return true;
+  };
+  // Обработчики самого приложения на document имеют приоритет. Не меняем обычную
+  // навигацию, скачивание, модификаторы или поведение старых хозяев.
+  window.addEventListener('click', (e) => {
+    if (!e.isTrusted || e.defaultPrevented || e.button !== 0 || e.metaKey || e.ctrlKey || e.shiftKey || e.altKey) return;
+    const link = e.target instanceof Element ? e.target.closest('a[href][target="_blank"]:not([download])') : null;
+    if (link instanceof HTMLAnchorElement && openExternal(link.href)) e.preventDefault();
+  });
   let sliderHost = false;
   let modalHost = false;
   let inModal = false;
@@ -200,6 +226,7 @@ export function connectScreen(o: ScreenOptions = {}): Screen {
     else if (m.type === 'yadro.theme') { dark = m.dark === true; setDark(dark); o.onTheme?.(dark); paint(); }
     else if (m.type === 'yadro.path' && typeof m.path === 'string') o.onPath?.(m.path);
     else if (m.type === 'yadro.slider.host' && typeof m.depth === 'number') {
+      externalHost = m.external === true;
       sliderHost = true; depth = Math.max(0, Math.floor(m.depth));
       modalHost = m.modals === true; inModal = m.modal === true && depth > 0;
     } else if ((m.type === 'yadro.slider.closed' || m.type === 'yadro.modal.closed') && typeof m.id === 'string') {
@@ -256,6 +283,7 @@ export function connectScreen(o: ScreenOptions = {}): Screen {
   return {
     ready: holder.get().then(() => undefined), api, json,
     navigate: (path) => post({ type: 'yadro.navigate', path }),
+    openExternal,
     open: (record) => post({ type: 'yadro.open', record }),
     toast: (text, kind = 'info') => post({ type: 'yadro.toast', text, kind }),
     download: (name, data) => post({ type: 'yadro.download', name, text: data }),
@@ -676,7 +704,7 @@ export function connectShell(o: ShellOptions = {}): Shell {
     // Перед сессией — что хозяин умеет слайдеры и глубина экрана (Ин-107): экран знает это к ready.
     const send = () => {
       if (loads > 1) return;
-      toChild({ type: 'yadro.slider.host', depth, modals: true, ...(inModal ? { modal: true } : {}) });
+      toChild({ type: 'yadro.slider.host', depth, modals: true, external: true, ...(inModal ? { modal: true } : {}) });
       if (session) toChild({ type: 'yadro.screen-session', ...session, nonce });
       toChild({ type: 'yadro.theme', dark });
     };
@@ -728,6 +756,13 @@ export function connectShell(o: ShellOptions = {}): Shell {
         else if (m.type === 'yadro.screen-session.request') {
           if (m.nonce !== nonce) return;
           if (Date.now() - issuedAt < 5000) send(); else request();
+        } else if (m.type === 'yadro.external') {
+          // Сообщение уже сопоставлено с рамкой по source. Фоновые экраны и
+          // запросы без пользовательского жеста не должны открывать вкладку.
+          if (!session || m.nonce !== nonce || document.activeElement !== frame || !navigator.userActivation?.isActive) return;
+          if (stack.length && stack[stack.length - 1]?.ref !== ref) return;
+          const href = externalHref(m.href, location.origin);
+          if (href) window.open(href, '_blank', 'noopener,noreferrer');
         } else if (m.type === 'yadro.open' && typeof m.record === 'string') mo.onOpen?.(m.record);
         else if (m.type === 'yadro.navigate' && typeof m.path === 'string') { const p = screenPath(m.path); if (p) mo.onNavigate?.(p); }
         else if (m.type === 'yadro.toast' && typeof m.text === 'string') mo.onToast?.(m.text.slice(0, 300), m.kind === 'error' ? 'error' : 'info');
