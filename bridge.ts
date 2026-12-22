@@ -132,13 +132,15 @@ export interface Screen {
   /**
    * Скачать файл, собранный экраном (Ин-107, Ин-111): у рамки экрана нет allow-downloads, файл сохраняет хозяин.
    * Белый список без макросов, архивов, скриптов и HTML: csv, txt, docx, xlsx, pptx, pdf, odt, ods, xml, json,
-   * png, jpg, jpeg, webp, gif. Текст, Blob или байты до 15 МБ.
+   * png, jpg, jpeg, webp, gif; с ядра 0.41.1 — звук и видео: mp3, m4a, aac, amr, ogg, oga, opus, wav, mp4, webm, mov, 3gp (Ин-117).
+   * Текст, Blob или байты до 15 МБ.
    */
   download(name: string, data: string | Uint8Array | ArrayBuffer | Blob): void;
   /**
    * Скачать файл записи ядра по его ID (Ин-111): хозяин забирает /api/v1/files/:id сессией этого экрана
-   * (проверяются права и сотрудника, и приложения) и сохраняет файл разрешённого формата.
-   * Имя берётся из Content-Disposition ответа; fallbackName используется, если заголовка нет.
+   * (проверяются права и сотрудника, и приложения) и сохраняет файл разрешённого формата (как у download).
+   * Имя берётся из Content-Disposition ответа; fallbackName используется, если заголовка нет. С ядра 0.41.1
+   * без предела 15 МБ: размер файла записи ограничен при загрузке (YADRO_FILES_MAX, Ин-117).
    */
   downloadFile(fileId: string, fallbackName?: string): void;
   /**
@@ -368,7 +370,21 @@ export const SAFE_DOWNLOAD_TYPES: Readonly<Record<string, string>> = {
   jpeg: 'image/jpeg',
   webp: 'image/webp',
   gif: 'image/gif',
+  // Звук и видео (Ин-117, 22.12): голосовые и ролики переписки — запасной путь, когда браузер их не проигрывает.
+  mp3: 'audio/mpeg',
+  m4a: 'audio/mp4',
+  aac: 'audio/aac',
+  amr: 'audio/amr',
+  ogg: 'audio/ogg',
+  oga: 'audio/ogg',
+  opus: 'audio/ogg',
+  wav: 'audio/wav',
+  mp4: 'video/mp4',
+  webm: 'video/webm',
+  mov: 'video/quicktime',
+  '3gp': 'video/3gpp',
 };
+/** Предел файла, который собрал сам экран (y.download). Файл записи (y.downloadFile) ограничен YADRO_FILES_MAX ядра. */
 const MAX_DOWNLOAD_BYTES = 15_000_000;
 const MAX_PRINT_CHARS = 2_000_000;
 
@@ -392,7 +408,8 @@ export function parseSafeDownloadName(raw: unknown): { name: string; ext: string
   const dot = s.lastIndexOf('.');
   if (dot <= 0 || dot === s.length - 1) return null;
   const ext = s.slice(dot + 1).toLowerCase();
-  const mime = SAFE_DOWNLOAD_TYPES[ext];
+  // Только свои ключи списка: «x.constructor» и «x.__proto__» нашлись бы в прототипе объекта (ревью 22.12).
+  const mime = Object.prototype.hasOwnProperty.call(SAFE_DOWNLOAD_TYPES, ext) ? SAFE_DOWNLOAD_TYPES[ext] : undefined;
   if (!mime) return null;
   const base = s.slice(0, dot).trim().slice(0, Math.max(1, 120 - ext.length - 1));
   if (!base || base === '.' || base === '..') return null;
@@ -591,7 +608,7 @@ export function connectShell(o: ShellOptions = {}): Shell {
     return plain?.[1]?.trim() || null;
   };
 
-  /** Сохранить файл экрана (Ин-107, Ин-111): разрешённый формат, текст/Blob/байты до 15 МБ, не чаще раза в секунду. */
+  /** Сохранить файл экрана (Ин-107, Ин-111, Ин-117): разрешённый формат, текст/Blob/байты до 15 МБ, не чаще раза в секунду. */
   const saveFile = (rawName: unknown, data: unknown, onError?: (msg: string) => void) => {
     const info = parseSafeDownloadName(rawName);
     if (!info) { onError?.('Этот формат файла не разрешён для скачивания'); return; }
@@ -633,15 +650,14 @@ export function connectShell(o: ShellOptions = {}): Shell {
         if (fresh) r = await go(fresh);
       }
       if (!r.ok) { onError?.(r.status === 404 ? 'Файл не найден' : `Не удалось скачать файл (${r.status})`); return; }
-      const len = Number(r.headers.get('content-length') ?? 0);
-      if (Number.isFinite(len) && len > MAX_DOWNLOAD_BYTES) { onError?.('Файл слишком большой для скачивания'); return; }
       const fromCore = dispositionName(r.headers.get('content-disposition'));
       const rawName = fromCore ? coreFileName(fromCore) : (typeof fallbackName === 'string' ? fallbackName : '');
       const info = parseSafeDownloadName(rawName);
-      if (!info) { onError?.('Этот формат файла не разрешён для скачивания'); return; }
-      const blob = await r.blob();
-      if (blob.size > MAX_DOWNLOAD_BYTES) { onError?.('Файл слишком большой для скачивания'); return; }
-      triggerBlobDownload(blob, info.name);
+      // Формат проверяется до чтения тела: запрещённый файл не скачивается в память хозяина.
+      if (!info) { void r.body?.cancel().catch(() => undefined); onError?.('Этот формат файла не разрешён для скачивания'); return; }
+      // Своего предела у файла записи нет (Ин-117, 22.12): его размер ядро ограничило при загрузке (YADRO_FILES_MAX),
+      // а видео переписки бывают больше 15 МБ.
+      triggerBlobDownload(await r.blob(), info.name);
     } catch {
       onError?.('Не удалось скачать файл');
     }
