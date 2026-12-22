@@ -11,7 +11,7 @@
 // Пользоваться ею не обязательно: протокол описан в 06-ui-shell.md и 06-ui.md (Ин-13).
 
 type Msg = { type?: unknown; [k: string]: unknown };
-interface Session { token: string; expiresAt: string; api: string; nonce: string }
+interface Session { opsBridge?: string; token: string; expiresAt: string; api: string; nonce: string }
 
 const isMsg = (d: unknown): d is Msg & { type: string } => !!d && typeof d === 'object' && typeof (d as Msg).type === 'string';
 const setDark = (dark: boolean) => { document.documentElement.dataset.theme = dark ? 'dark' : 'light'; };
@@ -31,18 +31,18 @@ export class YadroError extends Error {
 
 /** Вызовы API с сессией и одной повторной попыткой после 401 (сессия обновилась). */
 function client(getSession: () => Promise<Session>, renew: () => Promise<Session>) {
-  const api = async (path: string, init: RequestInit = {}): Promise<Response> => {
+  const api = async (path: string, init: RequestInit = {}, retry = true): Promise<Response> => {
     const go = async (s: Session) => {
       const headers = new Headers(init.headers);
       headers.set('authorization', `Bearer ${s.token}`);
       return fetch(`${s.api}${path}`, { ...init, credentials: 'omit', headers });
     };
     let r = await go(await getSession());
-    if (r.status === 401) r = await go(await renew());
+    if (retry && r.status === 401) r = await go(await renew());
     return r;
   };
-  const json = async <T = unknown>(method: string, path: string, body?: unknown): Promise<T> => {
-    const r = await api(path, { method, ...(body !== undefined ? { body: JSON.stringify(body), headers: { 'content-type': 'application/json' } } : {}) });
+  const json = async <T = unknown>(method: string, path: string, body?: unknown, retry = true): Promise<T> => {
+    const r = await api(path, { method, ...(body !== undefined ? { body: JSON.stringify(body), headers: { 'content-type': 'application/json' } } : {}) }, retry);
     const text = await r.text();
     const data = text ? JSON.parse(text) : null;
     if (!r.ok) {
@@ -224,7 +224,22 @@ export function connectScreen(o: ScreenOptions = {}): Screen {
   window.addEventListener('message', (e) => {
     if (e.source !== parent || !isMsg(e.data)) return;
     const m = e.data;
-    if (m.type === 'yadro.screen-session' && typeof m.token === 'string') holder.set({ token: m.token, expiresAt: String(m.expiresAt), api: String(m.api), nonce: String(m.nonce) });
+    if (m.type === 'yadro.screen-session' && typeof m.token === 'string') holder.set({ opsBridge: typeof m.opsBridge === 'string' ? m.opsBridge : undefined, token: m.token, expiresAt: String(m.expiresAt), api: String(m.api), nonce: String(m.nonce) });
+    else if (m.type === 'yadro.ops.changed') {
+      // Приложение с собственным обновлением отменяет стандартное предупреждение.
+      if (window.dispatchEvent(new CustomEvent('yadro:ops-changed', { cancelable: true })) && !document.getElementById('yadro-ops-notice')) {
+        const notice = document.createElement('div');
+        notice.id = 'yadro-ops-notice';
+        notice.setAttribute('role', 'status');
+        notice.style.cssText = 'position:fixed;top:8px;left:50%;transform:translateX(-50%);z-index:2147483647;background:Canvas;color:CanvasText;border:1px solid currentColor;border-radius:8px;padding:10px;max-width:90%;font:14px system-ui';
+        notice.textContent = 'Доступные действия изменились. Сохраните изменения и заново откройте экран. ';
+        const close = document.createElement('button');
+        close.textContent = 'Понятно';
+        close.onclick = () => notice.remove();
+        notice.append(close);
+        document.body.append(notice);
+      }
+    }
     else if (m.type === 'yadro.theme') { dark = m.dark === true; setDark(dark); o.onTheme?.(dark); paint(); }
     else if (m.type === 'yadro.path' && typeof m.path === 'string') o.onPath?.(m.path);
     else if (m.type === 'yadro.slider.host' && typeof m.depth === 'number') {
@@ -279,7 +294,41 @@ export function connectScreen(o: ScreenOptions = {}): Screen {
   // paint: true — экран сам скажет yadro.painted (хозяин без этого показывает рамку по load).
   post({ type: 'yadro.ready', paint: true });
   if (hinted) paint();
-  const { api, json } = client(holder.get, holder.renew);
+  const { api, json: direct } = client(holder.get, holder.renew);
+  // Только запрос списка. Собственный MessagePort привязан к запросившему документу.
+  const json = async <T = unknown>(method: string, path: string, body?: unknown): Promise<T> => {
+    if (method === 'GET' && path === '/ops' && body === undefined) {
+      const session = await holder.get();
+      if (session.opsBridge) {
+        let renewed = false;
+        const items = await new Promise<unknown[] | null>((resolve, reject) => {
+          const { port1, port2 } = new MessageChannel();
+          const timer = setTimeout(() => { port1.close(); reject(new YadroError(0, 'timeout', 'Истекло время ожидания списка операций')); }, 35000);
+          port1.onmessage = e => {
+            clearTimeout(timer);
+            port1.close();
+            if (e.data === null || Array.isArray(e.data)) return resolve(e.data);
+            const { status, error } = e.data ?? {};
+            // Как в client(): только 401 допускает однократное обновление пропуска.
+            if (status === 401) {
+              renewed = true;
+              void holder.renew().then(() => resolve(null), reject);
+              return;
+            }
+            reject(new YadroError(status ?? 0, error?.code ?? 'internal', error?.message ?? 'Не удалось получить операции', error?.details));
+          };
+          parent.postMessage({ type: 'yadro.ops.read', nonce: session.nonce }, '*', [port2]);
+        });
+        if (renewed) return direct<T>(method, path, body, false);
+        // ready и load могут доставить один и тот же пропуск дважды. При реальной замене сессии
+        // прежний ответ использовать нельзя — ниже список читается напрямую с новой.
+        const current = holder.current;
+        if (items && current && current.token === session.token && current.nonce === session.nonce
+          && current.opsBridge === session.opsBridge) return { items } as T;
+      }
+    }
+    return direct<T>(method, path, body);
+  };
   let start = '';
   try { start = decodeURI(location.hash.replace(/^#/, '')); } catch { start = ''; }
   return {
@@ -443,7 +492,7 @@ export function connectShell(o: ShellOptions = {}): Shell {
   let dark = false;
   let seq = 0;
   /** Вложенные рамки по номеру ref: ждут сессию экрана от страницы ядра. */
-  const frames = new Map<string, { app: string; deliver(s: Omit<Session, 'nonce'>): void; fail(code: string, reason: string | null): void; theme(d: boolean): void; source(): Window | null; onMsg(m: Msg): void }>();
+  const frames = new Map<string, { app: string; deliver(s: Omit<Session, 'nonce'>): void; fail(code: string, reason: string | null): void; opsChanged(): void; theme(d: boolean): void; source(): Window | null; onMsg(m: Msg, port?: MessagePort): void }>();
   window.addEventListener('message', (e) => {
     if (!isMsg(e.data)) return;
     const m = e.data;
@@ -451,16 +500,20 @@ export function connectShell(o: ShellOptions = {}): Shell {
       if (m.type === 'yadro.shell-session' && typeof m.token === 'string') holder.set({ token: m.token, expiresAt: String(m.expiresAt), api: String(m.api), nonce: String(m.nonce) });
       else if (m.type === 'yadro.location' && typeof m.path === 'string') { loc = m.path; o.onLocation?.(loc); }
       else if (m.type === 'yadro.theme') { dark = m.dark === true; setDark(dark); o.onTheme?.(dark); for (const f of frames.values()) f.theme(dark); for (const l of stack) if (l.kind === 'modal') l.scrim.style.background = modalScrim(); }
+      else if (m.type === 'yadro.ops.changed') {
+        const f = frames.get(String(m.ref));
+        if (f && f.app === m.app) f.opsChanged();
+      }
       else if (m.type === 'yadro.app-session') {
         const f = frames.get(String(m.ref));
         if (!f || f.app !== m.app) return;
-        if (typeof m.token === 'string') f.deliver({ token: m.token, expiresAt: String(m.expiresAt), api: String(m.api) });
+        if (typeof m.token === 'string') f.deliver({ opsBridge: typeof m.opsBridge === 'string' ? m.opsBridge : undefined, token: m.token, expiresAt: String(m.expiresAt), api: String(m.api) });
         else f.fail(String(m.error ?? 'internal'), typeof m.reason === 'string' ? m.reason : null);
       }
       return;
     }
     // Сообщения вложенных экранов — только из их рамок.
-    for (const f of frames.values()) if (e.source && e.source === f.source()) { f.onMsg(m); return; }
+    for (const f of frames.values()) if (e.source && e.source === f.source()) { f.onMsg(m, e.ports[0]); return; }
   });
   post({ type: 'yadro.ready' });
   const { api, json } = client(holder.get, holder.renew);
@@ -764,9 +817,20 @@ export function connectShell(o: ShellOptions = {}): Shell {
       },
       // Сбой сессии — рамку показываем (reveal снимает и спиннер): экран без yadro.painted иначе остался бы скрытым.
       fail: (code, reason) => { reveal(); unspin(); mo.onError?.(code, reason); },
+      opsChanged: () => toChild({ type: 'yadro.ops.changed' }),
       theme: (d) => { frame.style.colorScheme = d ? 'dark' : 'light'; toChild({ type: 'yadro.theme', dark: d }); },
-      onMsg(m) {
+      onMsg(m, port) {
         if (loads > 1) return;
+        if (m.type === 'yadro.ops.read' && port) {
+          // Метка прежняя — сессия сменилась, пока просьба шла: экран прочитает список сам, а не ждёт до срока.
+          if (m.nonce !== nonce || !session?.opsBridge || !holder.current) {
+            port.postMessage(null);
+            port.close();
+            return;
+          }
+          parent.postMessage({ type: 'yadro.ops.read', ref, app: mo.app, opsBridge: session.opsBridge, nonce: holder.current.nonce }, '*', [port]);
+          return;
+        }
         if (m.type === 'yadro.ready') { if (m.paint === true) paintAware = true; if (loads === 0) send(); }
         else if (m.type === 'yadro.painted') reveal();
         else if (m.type === 'yadro.screen-session.request') {
@@ -843,6 +907,7 @@ export function connectShell(o: ShellOptions = {}): Shell {
         const k = stack.findIndex((s) => s.opener === ref);
         if (k >= 0) closeFrom(k);
         dead = true; unspin(); frames.delete(ref); frame.remove();
+        ask({ type: 'yadro.ops.release', ref });
       },
     };
   }

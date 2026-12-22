@@ -1,7 +1,7 @@
 {
   "name": "@yadro/sdk",
-  "version": "0.41.1",
-  "description": "SDK приложений «Ядра» 0.41.1: типы манифеста и функций (index.ts), библиотеки моста (bridge.ts), сборщик пакета (yadro-pack), публикация в хабе (yadro-publish).",
+  "version": "0.43.0",
+  "description": "SDK приложений «Ядра» 0.43.0: типы манифеста и функций (index.ts), библиотеки моста (bridge.ts), сборщик пакета (yadro-pack), публикация в хабе (yadro-publish).",
   "type": "module",
   "license": "UNLICENSED",
   "engines": {
