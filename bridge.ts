@@ -118,7 +118,54 @@ export interface ScreenModal {
   close(result?: unknown): void;
 }
 
+/** Предупреждение поверх документа; второе такое же, пока открыто первое, не появляется. */
+function showNotice(id: string, text: string): void {
+  if (document.getElementById(id)) return;
+  const notice = document.createElement('div');
+  notice.id = id;
+  notice.setAttribute('role', 'status');
+  notice.style.cssText = 'position:fixed;top:8px;left:50%;transform:translateX(-50%);z-index:2147483647;background:Canvas;color:CanvasText;border:1px solid currentColor;border-radius:8px;padding:10px;max-width:90%;font:14px system-ui';
+  notice.textContent = text;
+  const close = document.createElement('button');
+  close.textContent = 'Понятно';
+  close.onclick = () => notice.remove();
+  notice.append(close);
+  document.body.append(notice);
+}
+
+/** Обработчик watchAccess, не завершившийся за этот срок, считается сбоем: иначе он глушил бы все следующие события. */
+const ACCESS_MS = 60_000;
+
+// Обновления не должны перекрывать друг друга или повторять операции записи.
+function watchAccess(refresh: () => Promise<void>): () => void {
+  let busy = false, pending = false, stopped = false;
+  const run = async () => {
+    if (busy) return;
+    busy = true;
+    try {
+      while (pending && !stopped) {
+        pending = false;
+        let timer: ReturnType<typeof setTimeout> | undefined;
+        try {
+          await Promise.race([refresh(), new Promise((_, no) => { timer = setTimeout(() => no(new Error('timeout')), ACCESS_MS); })]);
+        } catch {
+          if (!stopped) window.dispatchEvent(new Event('yadro:access-error'));
+        } finally { clearTimeout(timer); }
+      }
+    } finally { busy = false; }
+  };
+  const change = (e: Event) => { e.preventDefault(); pending = true; void run(); };
+  window.addEventListener('yadro:ops-changed', change);
+  return () => { stopped = true; window.removeEventListener('yadro:ops-changed', change); };
+}
+
 export interface Screen {
+  /**
+   * Права сотрудника могли измениться (06-ui-shell.md, ядро 0.44.0): refresh перечитывает операции, модель, профиль —
+   * без записи и без потери черновика. Вызовы не перекрываются; дольше 60 секунд — сбой (сам вызов не отменяется). Возвращает отписку. С обработчиком стандартного
+   * предупреждения нет. В /config_core события нет.
+   */
+  watchAccess: typeof watchAccess;
   /** Пришла первая сессия. */
   readonly ready: Promise<void>;
   api(path: string, init?: RequestInit): Promise<Response>;
@@ -181,6 +228,7 @@ export function connectScreen(o: ScreenOptions = {}): Screen {
   const parent = window.parent;
   const post = (m: Msg) => parent.postMessage(m, '*');
   const holder = sessionHolder((nonce) => post({ type: 'yadro.screen-session.request', nonce }));
+  window.addEventListener('yadro:access-error', () => post({ type: 'yadro.toast', kind: 'error', text: 'Не удалось обновить права. Сохраните черновик и переоткройте экран.' }));
   let dark = false;
   // Без белой вспышки: хозяин держит рамку скрытой, пока экран не нарисован в своей теме. Тему хозяин кладёт в адрес
   // рамки (?yadro-theme=dark) — экран ставит её сразу, до первой отрисовки; иначе ждёт yadro.theme. После темы и двух
@@ -227,17 +275,10 @@ export function connectScreen(o: ScreenOptions = {}): Screen {
     if (m.type === 'yadro.screen-session' && typeof m.token === 'string') holder.set({ opsBridge: typeof m.opsBridge === 'string' ? m.opsBridge : undefined, token: m.token, expiresAt: String(m.expiresAt), api: String(m.api), nonce: String(m.nonce) });
     else if (m.type === 'yadro.ops.changed') {
       // Приложение с собственным обновлением отменяет стандартное предупреждение.
-      if (window.dispatchEvent(new CustomEvent('yadro:ops-changed', { cancelable: true })) && !document.getElementById('yadro-ops-notice')) {
-        const notice = document.createElement('div');
-        notice.id = 'yadro-ops-notice';
-        notice.setAttribute('role', 'status');
-        notice.style.cssText = 'position:fixed;top:8px;left:50%;transform:translateX(-50%);z-index:2147483647;background:Canvas;color:CanvasText;border:1px solid currentColor;border-radius:8px;padding:10px;max-width:90%;font:14px system-ui';
-        notice.textContent = 'Доступные действия изменились. Сохраните изменения и заново откройте экран. ';
-        const close = document.createElement('button');
-        close.textContent = 'Понятно';
-        close.onclick = () => notice.remove();
-        notice.append(close);
-        document.body.append(notice);
+      // silent — изменились права, но не список операций: событие — без предупреждения.
+      const operations = m.silent !== true;
+      if (window.dispatchEvent(new CustomEvent('yadro:ops-changed', { cancelable: true, detail: { operations } })) && operations) {
+        showNotice('yadro-ops-notice', 'Доступные действия изменились. Сохраните изменения и заново откройте экран. ');
       }
     }
     else if (m.type === 'yadro.theme') { dark = m.dark === true; setDark(dark); o.onTheme?.(dark); paint(); }
@@ -332,7 +373,7 @@ export function connectScreen(o: ScreenOptions = {}): Screen {
   let start = '';
   try { start = decodeURI(location.hash.replace(/^#/, '')); } catch { start = ''; }
   return {
-    ready: holder.get().then(() => undefined), api, json,
+    ready: holder.get().then(() => undefined), api, json, watchAccess,
     navigate: (path) => post({ type: 'yadro.navigate', path }),
     openExternal,
     open: (record) => post({ type: 'yadro.open', record }),
@@ -382,6 +423,8 @@ export interface MountedScreen {
 }
 
 export interface Shell {
+  /** Как у экрана (Screen.watchAccess): например, перечитать меню. Экранам в рамках библиотека передаёт событие сама. */
+  watchAccess: typeof watchAccess;
   readonly ready: Promise<void>;
   api(path: string, init?: RequestInit): Promise<Response>;
   json<T = unknown>(method: string, path: string, body?: unknown): Promise<T>;
@@ -491,8 +534,10 @@ export function connectShell(o: ShellOptions = {}): Shell {
   let loc = location.pathname;
   let dark = false;
   let seq = 0;
+  // У шаблона нет хозяина, который покажет уведомление: ошибку своего watchAccess он показывает сам.
+  window.addEventListener('yadro:access-error', () => showNotice('yadro-access-notice', 'Не удалось обновить права. Сохраните изменения и обновите страницу. '));
   /** Вложенные рамки по номеру ref: ждут сессию экрана от страницы ядра. */
-  const frames = new Map<string, { app: string; deliver(s: Omit<Session, 'nonce'>): void; fail(code: string, reason: string | null): void; opsChanged(): void; theme(d: boolean): void; source(): Window | null; onMsg(m: Msg, port?: MessagePort): void }>();
+  const frames = new Map<string, { app: string; deliver(s: Omit<Session, 'nonce'>): void; fail(code: string, reason: string | null): void; opsChanged(silent?: boolean): void; theme(d: boolean): void; source(): Window | null; onMsg(m: Msg, port?: MessagePort): void }>();
   window.addEventListener('message', (e) => {
     if (!isMsg(e.data)) return;
     const m = e.data;
@@ -500,6 +545,10 @@ export function connectShell(o: ShellOptions = {}): Shell {
       if (m.type === 'yadro.shell-session' && typeof m.token === 'string') holder.set({ token: m.token, expiresAt: String(m.expiresAt), api: String(m.api), nonce: String(m.nonce) });
       else if (m.type === 'yadro.location' && typeof m.path === 'string') { loc = m.path; o.onLocation?.(loc); }
       else if (m.type === 'yadro.theme') { dark = m.dark === true; setDark(dark); o.onTheme?.(dark); for (const f of frames.values()) f.theme(dark); for (const l of stack) if (l.kind === 'modal') l.scrim.style.background = modalScrim(); }
+      else if (m.type === 'yadro.access.changed') {
+        window.dispatchEvent(new CustomEvent('yadro:ops-changed', { cancelable: true, detail: { operations: Array.isArray(m.refs) && m.refs.length > 0 } }));
+        for (const [ref, f] of frames) f.opsChanged(!Array.isArray(m.refs) || !m.refs.includes(ref));
+      }
       else if (m.type === 'yadro.ops.changed') {
         const f = frames.get(String(m.ref));
         if (f && f.app === m.app) f.opsChanged();
@@ -817,7 +866,7 @@ export function connectShell(o: ShellOptions = {}): Shell {
       },
       // Сбой сессии — рамку показываем (reveal снимает и спиннер): экран без yadro.painted иначе остался бы скрытым.
       fail: (code, reason) => { reveal(); unspin(); mo.onError?.(code, reason); },
-      opsChanged: () => toChild({ type: 'yadro.ops.changed' }),
+      opsChanged: silent => toChild({ type: 'yadro.ops.changed', silent }),
       theme: (d) => { frame.style.colorScheme = d ? 'dark' : 'light'; toChild({ type: 'yadro.theme', dark: d }); },
       onMsg(m, port) {
         if (loads > 1) return;
@@ -913,7 +962,7 @@ export function connectShell(o: ShellOptions = {}): Shell {
   }
 
   return {
-    ready: holder.get().then(() => undefined), api, json,
+    ready: holder.get().then(() => undefined), api, json, watchAccess,
     go: (path, replace = false) => { loc = path; ask({ type: 'yadro.go', path, replace }); },
     title: (text) => ask({ type: 'yadro.title', text }),
     logout: () => ask({ type: 'yadro.logout' }),
